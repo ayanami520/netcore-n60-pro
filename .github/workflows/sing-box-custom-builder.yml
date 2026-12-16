@@ -1,0 +1,359 @@
+name: sing-box-custom-builder
+
+# 说明：
+#   独立编译精简版 sing-box（linux/arm64 静态二进制，默认 5 个 tiny 核心 tag + Tailscale）
+#   并自动将上游 SealinGp/sing-box-easy 重打包为 aarch64_cortex-a53.ipk。
+#
+# 触发方式：
+#   默认仅支持手动触发（workflow_dispatch），不会在后台定时乱跑。
+#   把本文件提交到仓库默认分支（main）的 .github/workflows/ 目录后，
+#   进入 GitHub -> Actions -> sing-box-custom-builder -> 点击右侧 "Run workflow" 即可运行。
+#
+# 如以后确实需要定时自动执行，可取消下方 schedule 注释（UTC 时间，0 20 * * 0 = 北京时间每周一 04:00）：
+# on:
+#   schedule:
+#     - cron: '0 20 * * 0'
+#   workflow_dispatch:
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_sing_box:
+        description: '是否编译精简版 sing-box 内核'
+        required: true
+        type: boolean
+        default: true
+      sing_box_version:
+        description: 'sing-box 版本号（无需带 v，例如 1.14.9）'
+        required: false
+        type: string
+        default: '1.14.9'
+      enable_tailscale:
+        description: '是否编入 Tailscale（with_tailscale）'
+        required: true
+        type: boolean
+        default: true
+      repack_sbe:
+        description: '是否同步重打包 sing-box-easy（aarch64_cortex-a53.ipk）'
+        required: true
+        type: boolean
+        default: true
+      sbe_version:
+        description: 'sing-box-easy 版本号（无需带 v，例如 1.30.0）'
+        required: false
+        type: string
+        default: '1.30.0'
+
+permissions:
+  contents: write
+
+env:
+  TZ: Asia/Shanghai
+  TARGET_ARCH: aarch64_cortex-a53
+
+jobs:
+  build:
+    name: Build sing-box & Repack sing-box-easy
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Normalize inputs
+        id: meta
+        run: |
+          set -euo pipefail
+          SB_VER="${{ inputs.sing_box_version }}"
+          SB_VER="${SB_VER#v}"
+          SBE_VER="${{ inputs.sbe_version }}"
+          SBE_VER="${SBE_VER#v}"
+
+          if [ "${{ inputs.build_sing_box }}" != "true" ] && [ "${{ inputs.repack_sbe }}" != "true" ]; then
+            echo "::error::至少需要勾选 build_sing_box 或 repack_sbe 之一"
+            exit 1
+          fi
+
+          if [ "${{ inputs.build_sing_box }}" = "true" ] && [ -z "$SB_VER" ]; then
+            echo "::error::启用了 build_sing_box 但未填写 sing_box_version"
+            exit 1
+          fi
+
+          if [ "${{ inputs.repack_sbe }}" = "true" ] && [ -z "$SBE_VER" ]; then
+            echo "::error::启用了 repack_sbe 但未填写 sbe_version"
+            exit 1
+          fi
+
+          SUFFIX="tiny"
+          if [ "${{ inputs.enable_tailscale }}" = "true" ]; then
+            SUFFIX="tiny-ts"
+          fi
+
+          if [ "${{ inputs.build_sing_box }}" = "true" ] && [ "${{ inputs.repack_sbe }}" = "true" ]; then
+            RELEASE_TAG="sing-box-${SB_VER}-${SUFFIX}_sbe-${SBE_VER}"
+            RELEASE_NAME="sing-box ${SB_VER} (${SUFFIX}) + sing-box-easy ${SBE_VER} (${TARGET_ARCH})"
+          elif [ "${{ inputs.build_sing_box }}" = "true" ]; then
+            RELEASE_TAG="sing-box-${SB_VER}-${SUFFIX}-${TARGET_ARCH}"
+            RELEASE_NAME="sing-box ${SB_VER} (${SUFFIX}, linux-arm64)"
+          else
+            RELEASE_TAG="sing-box-easy-${SBE_VER}-${TARGET_ARCH}"
+            RELEASE_NAME="sing-box-easy ${SBE_VER} (${TARGET_ARCH} 重打包版)"
+          fi
+
+          mkdir -p dist
+
+          {
+            echo "sb_ver=${SB_VER}"
+            echo "sbe_ver=${SBE_VER}"
+            echo "suffix=${SUFFIX}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "release_name=${RELEASE_NAME}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Release Tag : ${RELEASE_TAG}"
+          echo "Release Name: ${RELEASE_NAME}"
+
+      # ========================================================================
+      # Part 1: 编译自定义精简版 sing-box（linux/arm64 纯静态二进制）
+      # ========================================================================
+      - name: Clone SagerNet/sing-box source
+        if: inputs.build_sing_box
+        run: |
+          set -euo pipefail
+          SB_VER="${{ steps.meta.outputs.sb_ver }}"
+          git clone --depth 1 --branch "v${SB_VER}" https://github.com/SagerNet/sing-box.git sing-box-src
+
+      - name: Detect Go version required by sing-box
+        if: inputs.build_sing_box
+        id: go-ver
+        run: |
+          set -euo pipefail
+          GO_MIN=$(grep -E '^go [0-9]+\.[0-9]+' sing-box-src/go.mod | awk '{print $2}')
+          GO_MINOR=$(echo "$GO_MIN" | cut -d. -f1,2)
+          echo "version=${GO_MINOR}.x" >> "$GITHUB_OUTPUT"
+          echo "go.mod requires Go ${GO_MIN} -> installing Go ${GO_MINOR}.x"
+
+      - name: Setup Go
+        if: inputs.build_sing_box
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.go-ver.outputs.version }}
+          cache: false
+
+      - name: Build custom tiny sing-box (linux/arm64)
+        if: inputs.build_sing_box
+        id: build-sb
+        run: |
+          set -euo pipefail
+          SB_VER="${{ steps.meta.outputs.sb_ver }}"
+          SUFFIX="${{ steps.meta.outputs.suffix }}"
+
+          cd sing-box-src
+
+          # 与 ImmortalWrt 官方 sing-box-tiny 默认 5 个核心 tag 一致
+          TAGS="with_clash_api,with_gvisor,with_quic,with_utls,with_wireguard"
+          if [ "${{ inputs.enable_tailscale }}" = "true" ]; then
+            TAGS="${TAGS},with_tailscale"
+          fi
+
+          # 追加官方 Go 1.23+/1.26 编译必需的底层 linkname 兼容 tag
+          if [ -f release/DEFAULT_BUILD_TAGS_OTHERS ]; then
+            for req_tag in badlinkname tfogo_checklinkname0; do
+              if grep -qw "$req_tag" release/DEFAULT_BUILD_TAGS_OTHERS; then
+                TAGS="${TAGS},${req_tag}"
+              fi
+            done
+          else
+            TAGS="${TAGS},badlinkname,tfogo_checklinkname0"
+          fi
+
+          # 复用官方 release/LDFLAGS（包含 multipathtcp=0,tlssha1=1 和 -checklinkname=0）
+          if [ -f release/LDFLAGS ]; then
+            LDFLAGS_SHARED="$(cat release/LDFLAGS)"
+          else
+            LDFLAGS_SHARED="-X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0"
+          fi
+
+          LDFLAGS="-X github.com/sagernet/sing-box/constant.Version=${SB_VER} ${LDFLAGS_SHARED} -s -w -buildid="
+
+          echo "Go version : $(go version)"
+          echo "Build tags : ${TAGS}"
+          echo "LDFlags    : ${LDFLAGS}"
+
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 GOTOOLCHAIN=local \
+            go build -v -trimpath -tags "${TAGS}" -ldflags "${LDFLAGS}" \
+            -o ../dist/sing-box ./cmd/sing-box
+
+          cd ..
+
+          # 检查产物是否为 arm64 静态可执行文件
+          file dist/sing-box
+          file dist/sing-box | grep -qi 'ARM aarch64'
+          file dist/sing-box | grep -qi 'statically linked'
+
+          # 顺手通过 qemu-aarch64-static 做真机架构烟雾测试，核实 version 输出
+          sudo apt-get -qq update
+          DEBIAN_FRONTEND=noninteractive sudo -E apt-get -qq install -y --no-install-recommends qemu-user-static
+          qemu-aarch64-static ./dist/sing-box version | tee sb-version.txt
+          grep -q "${SB_VER}" sb-version.txt
+
+          # 打包为 tar.gz（同时保留裸二进制方便直接 wget 到 /tmp）
+          ARCHIVE_NAME="sing-box-${SB_VER}-linux-arm64-${SUFFIX}.tar.gz"
+          tar -C dist --owner=0 --group=0 -czf "dist/${ARCHIVE_NAME}" sing-box
+          mv dist/sing-box "dist/sing-box-${SB_VER}-linux-arm64-${SUFFIX}"
+
+          BIN_BYTES=$(wc -c < "dist/sing-box-${SB_VER}-linux-arm64-${SUFFIX}")
+          BIN_MB=$(awk "BEGIN {printf \"%.2f\", ${BIN_BYTES}/1048576}")
+          TGZ_BYTES=$(wc -c < "dist/${ARCHIVE_NAME}")
+          TGZ_MB=$(awk "BEGIN {printf \"%.2f\", ${TGZ_BYTES}/1048576}")
+
+          {
+            echo "tags=${TAGS}"
+            echo "bin_file=sing-box-${SB_VER}-linux-arm64-${SUFFIX}"
+            echo "tgz_file=${ARCHIVE_NAME}"
+            echo "bin_mb=${BIN_MB}"
+            echo "tgz_mb=${TGZ_MB}"
+          } >> "$GITHUB_OUTPUT"
+
+      # ========================================================================
+      # Part 2: 下载并重打包 SealinGp/sing-box-easy 为 aarch64_cortex-a53.ipk
+      # ========================================================================
+      - name: Repack sing-box-easy for aarch64_cortex-a53
+        if: inputs.repack_sbe
+        id: repack-sbe
+        run: |
+          set -euo pipefail
+          SBE_VER="${{ steps.meta.outputs.sbe_ver }}"
+          SRC_IPK="sing-box-easy_${SBE_VER}_aarch64_generic.ipk"
+          DST_IPK="sing-box-easy_${SBE_VER}_${TARGET_ARCH}.ipk"
+          BASE_URL="https://github.com/SealinGp/sing-box-easy/releases/download/v${SBE_VER}"
+
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+
+          curl -fSL -o "${WORK}/${SRC_IPK}" "${BASE_URL}/${SRC_IPK}"
+          curl -fSL -o "${WORK}/${SRC_IPK}.sha256" "${BASE_URL}/${SRC_IPK}.sha256"
+
+          # 校验上游 SHA256（上游 .sha256 文件带构建路径，提取首列比对）
+          EXPECTED_SHA=$(awk '{print $1}' "${WORK}/${SRC_IPK}.sha256")
+          ACTUAL_SHA=$(sha256sum "${WORK}/${SRC_IPK}" | awk '{print $1}')
+          echo "Upstream SHA256: ${EXPECTED_SHA}"
+          echo "Actual   SHA256: ${ACTUAL_SHA}"
+          if [ -z "$EXPECTED_SHA" ] || [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
+            echo "::error::上游 sing-box-easy ipk SHA256 校验失败"
+            exit 1
+          fi
+
+          # 解开外层 ipk（仅修改 control.tar.gz 中的 Architecture 字段，data.tar.gz 原样保留）
+          mkdir -p "${WORK}/outer" "${WORK}/control"
+          tar -xzf "${WORK}/${SRC_IPK}" -C "${WORK}/outer"
+          tar -xzf "${WORK}/outer/control.tar.gz" -C "${WORK}/control"
+
+          if ! grep -q '^Architecture: aarch64_generic$' "${WORK}/control/control"; then
+            echo "::error::未在 control 文件中找到预期的 Architecture: aarch64_generic"
+            cat "${WORK}/control/control"
+            exit 1
+          fi
+
+          sed -i "s/^Architecture: aarch64_generic$/Architecture: ${TARGET_ARCH}/" "${WORK}/control/control"
+          echo "===== Updated control ====="
+          cat "${WORK}/control/control"
+          echo "==========================="
+
+          tar -C "${WORK}/control" --owner=0 --group=0 -czf "${WORK}/outer/control.tar.gz" .
+          tar -C "${WORK}/outer" --owner=0 --group=0 -czf "dist/${DST_IPK}" ./debian-binary ./control.tar.gz ./data.tar.gz
+
+          # 复核重打包后的 ipk
+          tar -tzf "dist/${DST_IPK}"
+          tar -xOf "dist/${DST_IPK}" ./control.tar.gz | tar -xzOf - ./control | grep -q "^Architecture: ${TARGET_ARCH}$"
+
+          IPK_BYTES=$(wc -c < "dist/${DST_IPK}")
+          IPK_MB=$(awk "BEGIN {printf \"%.2f\", ${IPK_BYTES}/1048576}")
+
+          {
+            echo "ipk_file=${DST_IPK}"
+            echo "ipk_mb=${IPK_MB}"
+            echo "upstream_sha=${EXPECTED_SHA}"
+          } >> "$GITHUB_OUTPUT"
+
+      # ========================================================================
+      # Part 3: 生成校验文件与 Release 说明并发布
+      # ========================================================================
+      - name: Generate SHA256SUMS and Release notes
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum * > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+          {
+            echo "# ${{ steps.meta.outputs.release_name }}"
+            echo ""
+            echo "适用设备：磊科 Netcore N60 Pro（MediaTek MT7986A / \`${TARGET_ARCH}\` / ImmortalWrt 24.10 Linux 6.6）"
+            echo ""
+
+            if [ "${{ inputs.build_sing_box }}" = "true" ]; then
+              echo "## sing-box 自定义精简内核"
+              echo ""
+              echo "- **版本**：\`v${{ steps.meta.outputs.sb_ver }}\`"
+              echo "- **构建标签**：\`${{ steps.build-sb.outputs.tags }}\`"
+              echo "- **产物大小**：裸二进制 \`${{ steps.build-sb.outputs.bin_mb }} MiB\` / 压缩包 \`${{ steps.build-sb.outputs.tgz_mb }} MiB\`"
+              echo ""
+              echo '```text'
+              cat sb-version.txt
+              echo '```'
+              echo ""
+            fi
+
+            if [ "${{ inputs.repack_sbe }}" = "true" ]; then
+              echo "## sing-box-easy 重打包面板"
+              echo ""
+              echo "- **版本**：\`v${{ steps.meta.outputs.sbe_ver }}\`（仅改 \`Architecture: aarch64_generic -> ${TARGET_ARCH}\`，\`data.tar.gz\` 原样未动）"
+              echo "- **安装包大小**：\`${{ steps.repack-sbe.outputs.ipk_mb }} MiB\`"
+              echo "- **上游原始包 SHA256 校验**：已通过（\`${{ steps.repack-sbe.outputs.upstream_sha }}\`）"
+              echo ""
+            fi
+
+            echo "## 路由器安全升级步骤（建议顺序）"
+            echo ""
+            echo '```sh'
+            echo '# 0. 确认 /overlay 剩余空间并备份现有配置与数据库'
+            echo 'df -h /overlay'
+            echo 'mkdir -p /root/sb-backup'
+            echo 'cp -a /etc/sing-box/config.json /etc/sing-box/sing-box-easy.db /etc/sing-box-easy/app.yml /root/sb-backup/ 2>/dev/null || true'
+            if [ "${{ inputs.repack_sbe }}" = "true" ]; then
+              echo ''
+              echo '# 1. 先升级 sing-box-easy 面板（不断网，不重启 sing-box）'
+              echo "opkg install /tmp/${{ steps.repack-sbe.outputs.ipk_file }}"
+              echo '# 打开面板 -> Configuration -> Compatibility 预览 1.14 兼容性并完成引导迁移'
+            fi
+            if [ "${{ inputs.build_sing_box }}" = "true" ]; then
+              echo ''
+              echo '# 2. 将新内核放到 /tmp 先做预检（确保返回 0 无报错再替换）'
+              echo "chmod +x /tmp/${{ steps.build-sb.outputs.bin_file }}"
+              echo "/tmp/${{ steps.build-sb.outputs.bin_file }} version"
+              echo "/tmp/${{ steps.build-sb.outputs.bin_file }} check -c /etc/sing-box/config.json"
+              echo ''
+              echo '# 3. 校验通过后正式替换并重启'
+              echo '/etc/init.d/sing-box stop'
+              echo "mv /tmp/${{ steps.build-sb.outputs.bin_file }} /usr/bin/sing-box"
+              echo 'chmod 755 /usr/bin/sing-box'
+              echo '/etc/init.d/sing-box start'
+              echo 'logread -e sing-box | tail -n 30'
+              echo ''
+              echo '# 如遇异常一键回滚到固件自带 1.12.25：'
+              echo '# /etc/init.d/sing-box stop && cp -a /rom/usr/bin/sing-box /usr/bin/sing-box && /etc/init.d/sing-box start'
+              echo '# （如需回收 overlay 空间，可在确认回滚后删掉 /overlay/upper/usr/bin/sing-box 并重启路由器）'
+            fi
+            echo '```'
+            echo ""
+            echo "## SHA256SUMS"
+            echo ""
+            echo '```text'
+            cat dist/SHA256SUMS
+            echo '```'
+          } > release_body.md
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.release_tag }}
+          name: ${{ steps.meta.outputs.release_name }}
+          body_path: release_body.md
+          files: dist/*
