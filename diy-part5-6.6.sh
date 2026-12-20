@@ -169,8 +169,121 @@ if [ -f "$SSRPLUS_MK" ]; then
 		echo "[diy-6] !! 警告：仍有 select PACKAGE_v2ray-geoip 残留，请人工检查"
 	fi
 else
-	echo "[diy-6] !! 警告：$SSRPLUS_MK 不存在，mihomo / v2ray-geoip 仍会被编入固件！"
+	echo "[diy-6] 未启用 helloworld 源（$SSRPLUS_MK 不存在），无需处理，跳过"
 fi
+
+
+# ============================================================
+# 开关 7：内置 sing-box 1.14.10 tiny-ts（含 Tailscale）到只读层 SquashFS
+#   说明：
+#   · 从本仓库 Release 拉取已通过 ARM64 真机验证的静态二进制并校验 SHA256，
+#     直接内置到 /usr/bin/sing-box（不占用 /overlay 空间）。
+#   · 同步写入干净的 /etc/init.d/sing-box（去掉过时的 ENABLE_DEPRECATED_SPECIAL_OUTBOUNDS）、
+#     默认 /etc/config/sing-box、以及 /lib/upgrade/keep.d/sing-box（保证后续升级保留配置）。
+# ============================================================
+SB_VER="1.14.10"
+SB_URL="https://github.com/ayanami520/netcore-n60-pro/releases/download/sing-box-1.14.10-tiny-ts_sbe-1.31.0/sing-box-1.14.10-linux-arm64-tiny-ts"
+SB_SHA256="6556299376c70b04e94c1fc3b2c30e71445ca1793f12ccd7ca10d305e01f2260"
+
+echo "[diy-7] 下载并内置 sing-box ${SB_VER} (tiny-ts) ..."
+mkdir -p files/usr/bin files/etc/init.d files/etc/config files/etc/sing-box files/lib/upgrade/keep.d
+curl -fsSL -o files/usr/bin/sing-box "$SB_URL"
+ACTUAL_SHA=$(sha256sum files/usr/bin/sing-box | awk '{print $1}')
+echo "[diy-7] sing-box SHA256: $ACTUAL_SHA"
+if [ "$ACTUAL_SHA" != "$SB_SHA256" ]; then
+	echo "[diy-7] !! 错误：sing-box SHA256 校验失败（期望 $SB_SHA256）"
+	exit 1
+fi
+chmod 0755 files/usr/bin/sing-box
+
+cat > files/etc/init.d/sing-box <<'SBINITEOF'
+#!/bin/sh /etc/rc.common
+
+USE_PROCD=1
+START=99
+
+script=$(readlink "$initscript")
+NAME="$(basename ${script:-$initscript})"
+PROG="/usr/bin/sing-box"
+
+start_service() {
+	config_load "$NAME"
+
+	local enabled user group conffile workdir ifaces
+	local log_stdout log_stderr
+	config_get_bool enabled "main" "enabled" "0"
+	[ "$enabled" -eq "1" ] || return 0
+
+	config_get user "main" "user" "root"
+	config_get conffile "main" "conffile"
+	config_get ifaces "main" "ifaces"
+	config_get workdir "main" "workdir" "/usr/share/sing-box"
+	config_get_bool log_stdout "main" "log_stdout" "0"
+	config_get_bool log_stderr "main" "log_stderr" "1"
+
+	mkdir -p "$workdir"
+	local group="$(id -ng $user)"
+	chown $user:$group "$workdir"
+
+	procd_open_instance "$NAME.main"
+	procd_set_param command "$PROG" run -c "$conffile" -D "$workdir"
+
+	# Use root user if you want to use the TUN mode.
+	procd_set_param user "$user"
+	procd_set_param file "$conffile"
+	[ -z "$ifaces" ] || procd_set_param netdev $ifaces
+	procd_set_param stdout "$log_stdout"
+	procd_set_param stderr "$log_stderr"
+	procd_set_param limits core="unlimited"
+	procd_set_param limits nofile="1000000 1000000"
+	procd_set_param respawn
+
+	procd_close_instance
+}
+
+service_triggers() {
+	local ifaces
+	config_load "$NAME"
+	config_get ifaces "main" "ifaces"
+	procd_open_trigger
+	for iface in $ifaces; do
+		procd_add_interface_trigger "interface.*.up" $iface /etc/init.d/$NAME restart
+	done
+	procd_close_trigger
+	procd_add_reload_trigger "$NAME"
+}
+SBINITEOF
+chmod 0755 files/etc/init.d/sing-box
+
+cat > files/etc/config/sing-box <<'SBCFGEOF'
+config sing-box 'main'
+	option enabled '0'
+	option user 'root'
+	option conffile '/etc/sing-box/config.json'
+	option workdir '/usr/share/sing-box'
+	option log_stderr '1'
+	option log_stdout '0'
+SBCFGEOF
+chmod 0600 files/etc/config/sing-box
+
+cat > files/etc/sing-box/config.json <<'SBJSONEOF'
+{}
+SBJSONEOF
+chmod 0600 files/etc/sing-box/config.json
+
+cat > files/lib/upgrade/keep.d/sing-box <<'SBKEEPEOF'
+/etc/sing-box/
+/etc/sing-box-easy/
+SBKEEPEOF
+chmod 0644 files/lib/upgrade/keep.d/sing-box
+
+cat > package/base-files/files/etc/uci-defaults/98-enable-sing-box <<'SBENEOF'
+#!/bin/sh
+/etc/init.d/sing-box enable
+exit 0
+SBENEOF
+chmod 0755 package/base-files/files/etc/uci-defaults/98-enable-sing-box
+echo "[diy-7] sing-box ${SB_VER} (tiny-ts) 已内置完成"
 
 echo "============================================================"
 echo " diy-part5-6.6.sh 执行完毕"
